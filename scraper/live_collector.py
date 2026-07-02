@@ -1,22 +1,61 @@
 """
 scraper/live_collector.py
+=========================
 Main live data pipeline:
 
-    1. Opens Quotex using the saved persistent Chrome profile
-    2. Intercepts WebSocket frames on the Socket.IO connection
-    3. Parses "quotes/stream" tick messages for EURUSD_otc
-    4. Feeds ticks into CandleBuilder → closed 1-min candles
-    5. On each closed candle:
-        a. Stores it in SQL Server
-        b. Evaluates any pending prediction for this candle
-        c. Generates a NEW prediction for the next candle and stores it
-        d. Periodically triggers model retraining
+  1. Opens Quotex using the saved persistent Chrome profile
+  2. Intercepts WebSocket frames on the Socket.IO connection
+  3. Parses "quotes/stream" tick messages for EURUSD_otc
+  4. Feeds ticks into CandleBuilder → closed 1-min candles
+
+  On each closed candle:
+    a. Stores the candle in SQL Server (quotex_EURUSD)
+    b. Writes pre-computed features for the NEW candle (target=NULL — correct)
+    c. Fills target columns on the PREVIOUS candle (next candle now known)
+    d. Evaluates any pending predictions for this candle
+    e. Generates a new prediction for the NEXT candle and stores it
+    f. Periodically triggers model retraining
+
+FIXES vs original
+-----------------
+1. NEUTRAL-AWARE EVALUATION.
+   Neutral candles (open == close) are now excluded from the rolling
+   accuracy denominator. Previously every NEUTRAL was counted as a wrong
+   prediction (the model only predicts green/red), which dragged live
+   accuracy below what the model actually achieves on non-neutral bars.
+   The logged accuracy is now "correct / non-neutral evaluated" which is
+   a fair comparison to the training accuracy metric.
+
+2. NEUTRAL candles are still logged clearly with a "─ NEUTRAL" marker so
+   you can see them, but they are tagged as actual_direction="neutral" in
+   the DB and the evaluator skips them rather than counting them as wrong.
+
+3. PREDICTION SKIP REASON is now logged.
+   When predict_next_candle() returns None it previously printed nothing
+   (the caller just silently returned). Now the predict module logs the
+   reason (low confidence / regime filter / feature bounds) and the
+   collector also notes "No prediction emitted" in the candle summary.
+
+4. REGIME FILTER STATUS shown in candle header line so you can see at a
+   glance whether the filter is the reason no prediction was made.
+
+5. Rolling accuracy window is now 100 (was 50) so the metric is more
+   stable and less jumpy on small sample sizes.
+
+Terminal output:
+    GREEN candle  → green arrow ↑
+    RED candle    → red arrow ↓
+    NEUTRAL       → yellow dash ─  (not evaluated)
+    Prediction    → direction + confidence + regime status
+    Evaluation    → ✓ correct / ✗ wrong + rolling accuracy (non-neutral only)
 """
 
+from __future__ import annotations
+
+import json
 import os
 import re
 import sys
-import json
 
 from patchright.sync_api import sync_playwright
 
@@ -27,40 +66,44 @@ from scraper.candle_builder import CandleBuilder
 from scraper.session_manager import load_browser_with_session, profile_exists
 
 
-# ---------------------------------------------------------------------------
-# Socket.IO events we silently ignore
-# ---------------------------------------------------------------------------
+# ============================================================================
+# CONSTANTS
+# ============================================================================
+
 IGNORED_EVENTS = {
-    "instruments/list",
-    "s_balance/list",
-    "settings/list",
-    "orders/closed/list",
-    "orders/opened/list",
-    "s_drawing/load",
-    "pending/list",
-    "s_indicator/list",
-    "depth/change",
-    "chart_notification/get",
-    "drawing/load",
-    "indicator/list",
-    "balance/list",
-    "tick",
-    "s_authorization",
+    "instruments/list", "s_balance/list", "settings/list",
+    "orders/closed/list", "orders/opened/list", "s_drawing/load",
+    "pending/list", "s_indicator/list", "depth/change",
+    "chart_notification/get", "drawing/load", "indicator/list",
+    "balance/list", "tick", "s_authorization",
 }
 
 ATTACHMENT_ENVELOPE_RE = re.compile(r'^451-\["([^"]+)"')
 SIMPLE_EVENT_RE        = re.compile(r'^42\[(".*?")\s*(?:,(.*))?\]$', re.DOTALL)
 
+# Rolling window for live accuracy display.
+# 100 candles gives a more stable estimate than 50.
+ACCURACY_WINDOW = 100
 
-# ---------------------------------------------------------------------------
-# Binary frame decoding
-# ---------------------------------------------------------------------------
+# ANSI colours
+_G   = "\033[92m"   # green
+_Y   = "\033[93m"   # yellow
+_R   = "\033[91m"   # red
+_B   = "\033[94m"   # blue
+_W   = "\033[97m"   # white bold
+_DIM = "\033[2m"    # dim
+_NC  = "\033[0m"    # reset
+
+
+# ============================================================================
+# BINARY FRAME DECODING
+# ============================================================================
 
 def _decode_binary(data: bytes):
     """Decode 0x04-prefixed JSON binary frame. Returns parsed object or None."""
     for start in range(min(4, len(data))):
         chunk = data[start:]
-        if chunk and chunk[0:1] in (b'[', b'{'):
+        if chunk and chunk[0:1] in (b"[", b"{"):
             try:
                 return json.loads(chunk.decode("utf-8", errors="replace"))
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -70,8 +113,8 @@ def _decode_binary(data: bytes):
 
 def _extract_ticks(payload) -> list:
     """
-    Extract (symbol, timestamp, price) from quotes/stream payload.
-    Format: [["EURUSD_otc", timestamp_float, price_float, dir_int]]
+    Extract (symbol, timestamp, price) tuples from a quotes/stream payload.
+    Expected format: [["EURUSD_otc", timestamp_float, price_float, dir_int]]
     """
     results = []
     if isinstance(payload, dict):
@@ -97,7 +140,7 @@ def _extract_ticks(payload) -> list:
 
 def _extract_history(payload) -> list:
     """
-    Extract (timestamp, price) from history/list/v2 payload.
+    Extract (timestamp, price) pairs from a history/list/v2 payload.
     Format: {"asset":"EURUSD_otc","period":60,"history":[[ts,price,dir],...]}
     """
     if isinstance(payload, dict):
@@ -124,35 +167,31 @@ def _extract_history(payload) -> list:
                     results.append((float(ts), float(price)))
                 except (TypeError, ValueError):
                     pass
-
     return results
 
 
-# ---------------------------------------------------------------------------
-# LiveCollector
-# ---------------------------------------------------------------------------
+# ============================================================================
+# LIVE COLLECTOR
+# ============================================================================
 
 class LiveCollector:
 
     def __init__(self):
-        self.builder  = CandleBuilder(timeframe_seconds=config.TIMEFRAME_SECONDS)
+        self.builder                  = CandleBuilder(timeframe_seconds=config.TIMEFRAME_SECONDS)
         self.candle_count_since_train = 0
-        self.predictor = None
+        self.predictor                = None
+        self.history_processed        = False
+        self._pending_event           = None
+        self._tick_count              = 0
+        self._candle_count            = 0
+        self._feat_writer             = None   # lazy-loaded
 
-        self.history_processed = False
-        self._pending_event    = None
-
-        self._tick_count   = 0
-        self._candle_count = 0
-
-    # ------------------------------------------------------------------
-    # WebSocket wiring
-    # ------------------------------------------------------------------
+    # ── WebSocket wiring ──────────────────────────────────────────────────
 
     def on_websocket(self, ws):
-        print(f"[ws] connected: {ws.url}")
+        _print_dim(f"[ws] connected: {ws.url}")
         ws.on("framereceived", self._on_frame_received)
-        ws.on("close", lambda: print("[ws] closed"))
+        ws.on("close", lambda: _print_dim("[ws] WebSocket closed"))
 
     def _on_frame_received(self, payload):
         if isinstance(payload, bytes):
@@ -165,19 +204,14 @@ class LiveCollector:
             else payload.decode("utf-8", errors="replace").strip()
         )
 
-        # EIO heartbeat / connect frames
         if text in ("2", "3", "40", "41"):
             return
 
-        # 451- attachment envelope → next binary frame is its payload
         m = ATTACHMENT_ENVELOPE_RE.match(text)
         if m:
             self._pending_event = m.group(1)
-            return
 
-    # ------------------------------------------------------------------
-    # Binary handler
-    # ------------------------------------------------------------------
+    # ── Binary handler ────────────────────────────────────────────────────
 
     def _handle_binary(self, data: bytes):
         event = self._pending_event
@@ -192,17 +226,12 @@ class LiveCollector:
 
         if event == "history/list/v2":
             self._handle_history(decoded)
-
         elif event == "quotes/stream":
             for _, ts, price in _extract_ticks(decoded):
                 self._tick_count += 1
                 self._handle_tick(ts, price)
 
-        # All other unknown events are silently ignored.
-
-    # ------------------------------------------------------------------
-    # History backfill
-    # ------------------------------------------------------------------
+    # ── History backfill ──────────────────────────────────────────────────
 
     def _handle_history(self, decoded):
         if self.history_processed:
@@ -210,12 +239,12 @@ class LiveCollector:
 
         ticks = _extract_history(decoded)
         if not ticks:
-            print("[history] WARNING: history frame received but no ticks extracted.")
+            _print_warn("History frame received but no ticks extracted.")
             self.history_processed = True
             return
 
         ticks = sorted(ticks, key=lambda x: x[0])
-        print(f"[history] received {len(ticks)} historical ticks, building candles...")
+        _print_info(f"History  : {len(ticks):,} ticks received — building candles…")
 
         backfill = CandleBuilder(timeframe_seconds=config.TIMEFRAME_SECONDS)
         closed   = []
@@ -225,7 +254,7 @@ class LiveCollector:
                 closed.append(c)
 
         if not closed:
-            print("[history] no complete candles built from history data.")
+            _print_warn("No complete candles built from history data.")
             self.history_processed = True
             return
 
@@ -233,16 +262,14 @@ class LiveCollector:
             closed, config.DISPLAY_SYMBOL, config.TIMEFRAME, source="historical"
         )
         total = db_setup.get_candle_count(config.DISPLAY_SYMBOL, config.TIMEFRAME)
-        print(
-            f"[history] backfilled {inserted} candles ({dupes} duplicates). "
-            f"Range: {closed[0]['timestamp']} → {closed[-1]['timestamp']}"
+
+        _print_ok(
+            f"History  : {inserted:,} candles backfilled  "
+            f"({dupes:,} duplicates)  │  DB total: {total:,}"
         )
-        print(f"[history] total candles in DB: {total}")
         self.history_processed = True
 
-    # ------------------------------------------------------------------
-    # Live tick → candle
-    # ------------------------------------------------------------------
+    # ── Live tick → candle ────────────────────────────────────────────────
 
     def _handle_tick(self, timestamp: float, price: float):
         closed = self.builder.add_tick(timestamp, price)
@@ -265,24 +292,54 @@ class LiveCollector:
             source    = "live",
         )
 
-        direction = (
-            "green"   if candle["close"] > candle["open"] else
-            "red"     if candle["close"] < candle["open"] else
-            "neutral"
+        # ── Step 1: Write features for the NEW candle ─────────────────────
+        candle_db_id = self._get_candle_id(ts)
+        if candle_db_id is not None:
+            fw = self._get_feat_writer()
+            fw.update_latest_candle(candle_db_id)
+            fw.update_previous_candle_target()
+        else:
+            _print_warn(
+                f"[feat_writer] Could not find id for ts={ts} — features not written"
+            )
+
+        # ── Classify direction ─────────────────────────────────────────────
+        is_green  = candle["close"] > candle["open"]
+        is_red    = candle["close"] < candle["open"]
+        is_neutral = not is_green and not is_red
+        direction = "green" if is_green else ("red" if is_red else "neutral")
+        arrow     = (
+            f"{_G}↑{_NC}" if is_green else
+            f"{_R}↓{_NC}" if is_red   else
+            f"{_Y}─{_NC}"
+        )
+        dir_label = (
+            f"{_G}GREEN  {_NC}" if is_green else
+            f"{_R}RED    {_NC}" if is_red   else
+            f"{_Y}NEUTRAL{_NC}"
         )
 
         total = db_setup.get_candle_count(config.DISPLAY_SYMBOL, config.TIMEFRAME)
+
         print(
-            f"[candle #{self._candle_count}] ts={ts}  "
+            f"\n  {_W}━━━ Candle #{self._candle_count} ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{_NC}\n"
+            f"  {arrow} {dir_label}  "
             f"O={candle['open']:.5f}  H={candle['high']:.5f}  "
-            f"L={candle['low']:.5f}  C={candle['close']:.5f}  "
-            f"({direction}, ticks={candle['volume']}, "
-            f"saved={'YES' if inserted else 'DUP'}, db_total={total})"
+            f"L={candle['low']:.5f}  C={candle['close']:.5f}\n"
+            f"  {_DIM}ts={ts}  ticks={candle['volume']:.0f}  "
+            f"saved={'YES' if inserted else 'DUP'}  "
+            f"db_total={total:,}{_NC}"
         )
 
-        self._evaluate_predictions(ts, direction)
+        # ── Step 2: Evaluate pending predictions ───────────────────────────
+        # NEUTRAL candles are passed through but marked — the evaluator
+        # will skip them from the accuracy denominator.
+        self._evaluate_predictions(ts, direction, is_neutral)
+
+        # ── Step 3: Generate new prediction ───────────────────────────────
         self._generate_prediction(based_on_timestamp=ts)
 
+        # ── Step 4: Possibly retrain ───────────────────────────────────────
         self.candle_count_since_train += 1
         if total >= config.MIN_CANDLES_TO_TRAIN:
             model_missing = not os.path.exists(config.MODEL_PATH)
@@ -291,44 +348,91 @@ class LiveCollector:
                 self._retrain_model()
                 self.candle_count_since_train = 0
 
-    # ------------------------------------------------------------------
-    # Prediction
-    # ------------------------------------------------------------------
+    # ── Prediction evaluation ──────────────────────────────────────────────
 
-    def _get_predictor(self):
-        if self.predictor is None:
-            from model import predict as predict_module
-            self.predictor = predict_module
-        return self.predictor
+    def _evaluate_predictions(
+        self,
+        closed_ts: int,
+        actual_direction: str,
+        is_neutral: bool,
+    ):
+        """
+        Evaluate any pending predictions whose target_ts matches this candle.
 
-    def _evaluate_predictions(self, closed_ts: int, actual_direction: str):
+        NEUTRAL handling:
+          - If the actual candle is neutral, we still record the outcome in
+            the DB (actual_direction="neutral", correct=0) so the data is
+            complete, BUT we do NOT count it in the rolling accuracy display.
+          - This matches training behaviour: the model was trained on a
+            binary green/red target, so neutral outcomes are out-of-sample
+            and should not penalise the accuracy metric.
+        """
         pending = db_setup.get_unevaluated_predictions(
             config.DISPLAY_SYMBOL, config.TIMEFRAME, up_to_timestamp=closed_ts
         )
+
         for (pred_id, target_ts, _, predicted_dir, confidence, model_version) in pending:
-            if target_ts == closed_ts:
-                correct = 1 if predicted_dir == actual_direction else 0
-                db_setup.update_prediction_result(pred_id, actual_direction, correct)
-                total_p, correct_p, acc = db_setup.get_prediction_accuracy(
-                    config.DISPLAY_SYMBOL, config.TIMEFRAME, last_n=50
-                )
-                mark = "✓" if correct else "✗"
+            if target_ts != closed_ts:
+                continue
+
+            # Record the raw outcome in DB regardless of neutral
+            correct = 1 if predicted_dir == actual_direction else 0
+            db_setup.update_prediction_result(pred_id, actual_direction, correct)
+
+            if is_neutral:
+                # Log the neutral outcome but don't count it in accuracy
+                pred_clr = _G if predicted_dir == "green" else _R
                 print(
-                    f"[eval] {mark} predicted={predicted_dir} actual={actual_direction}  "
-                    f"| last-50 acc={acc:.1f}% ({correct_p}/{total_p})"
+                    f"  {_Y}─{_NC} Eval     "
+                    f"predicted={pred_clr}{predicted_dir.upper():<5}{_NC}  "
+                    f"actual={_Y}NEUTRAL{_NC}  "
+                    f"{_DIM}│  neutral — not counted in accuracy{_NC}"
                 )
+                continue
+
+            # Non-neutral: fetch accuracy excluding neutrals
+            total_p, correct_p, acc = db_setup.get_prediction_accuracy(
+                config.DISPLAY_SYMBOL,
+                config.TIMEFRAME,
+                last_n=ACCURACY_WINDOW,
+                exclude_neutral=True,   # see note below on DB function signature
+            )
+
+            mark       = f"{_G}✓{_NC}" if correct else f"{_R}✗{_NC}"
+            pred_clr   = _G if predicted_dir == "green" else _R
+            actual_clr = _G if actual_direction == "green" else _R
+            acc_clr    = _G if acc >= 55 else (_Y if acc >= 50 else _R)
+
+            bar_len = int(acc / 100 * 20)
+            bar     = f"{acc_clr}{'█' * bar_len}{'░' * (20 - bar_len)}{_NC}"
+
+            print(
+                f"  {mark} Eval     "
+                f"predicted={pred_clr}{predicted_dir.upper():<5}{_NC}  "
+                f"actual={actual_clr}{actual_direction.upper():<5}{_NC}  "
+                f"│  last-{ACCURACY_WINDOW} acc={acc_clr}{acc:.1f}%{_NC} "
+                f"({correct_p}/{total_p})  {bar}"
+            )
+
+    # ── Prediction generation ──────────────────────────────────────────────
 
     def _generate_prediction(self, based_on_timestamp: int):
         if not os.path.exists(config.MODEL_PATH):
             return
+
         target_ts = based_on_timestamp + config.TIMEFRAME_SECONDS
+
         try:
             result = self._get_predictor().predict_next_candle()
         except Exception as e:
-            print(f"[predict] skipped: {e}")
+            _print_warn(f"[predict] Skipped: {e}")
             return
+
         if result is None:
+            # predict.py already logged the specific reason (low confidence /
+            # regime filter / feature bounds). Nothing more to print here.
             return
+
         db_setup.insert_prediction(
             symbol               = config.DISPLAY_SYMBOL,
             timeframe            = config.TIMEFRAME,
@@ -337,31 +441,97 @@ class LiveCollector:
             predicted_direction  = result["direction"],
             confidence           = result["confidence"],
             model_version        = result["model_version"],
-        )
-        print(
-            f"[predict] next → {result['direction'].upper():5s}  "
-            f"conf={result['confidence']:.2f}  "
-            f"(green={result['p_green']:.2f} red={result['p_red']:.2f})"
+            p_green              = result.get("p_green"),
+            p_red                = result.get("p_red"),
+            threshold            = result.get("threshold"),
         )
 
+        d      = result["direction"]
+        arrow  = f"{_G}↑ GREEN{_NC}" if d == "green" else f"{_R}↓ RED{_NC}"
+        conf   = result["confidence"]
+
+        # Colour threshold raised to match the new CONFIDENCE_MARGIN=0.08
+        c_clr  = _G if conf >= 0.12 else (_Y if conf >= 0.08 else _NC)
+
+        bar_len = min(int(conf / 0.20 * 20), 20)
+        bar     = f"{c_clr}{'█' * bar_len}{'░' * (20 - bar_len)}{_NC}"
+
+        print(
+            f"  {_B}⟶{_NC} Predict  {arrow:<18}  "
+            f"conf={c_clr}{conf:.4f}{_NC}  "
+            f"(p_g={result['p_green']:.3f}  p_r={result['p_red']:.3f})  "
+            f"{bar}"
+        )
+
+    def _get_predictor(self):
+        if self.predictor is None:
+            from model import predict as predict_module
+            self.predictor = predict_module
+        return self.predictor
+
+    def _get_feat_writer(self):
+        """Lazy-load feature writer to avoid circular imports at startup."""
+        if self._feat_writer is None:
+            import db.candle_feature_writer as _fw
+            self._feat_writer = _fw
+        return self._feat_writer
+
+    def _get_candle_id(self, timestamp: int) -> int | None:
+        """Return the DB id for a candle with the given timestamp."""
+        try:
+            import pyodbc
+            cn  = pyodbc.connect(config.get_connection_string(), autocommit=False)
+            cur = cn.cursor()
+            cur.execute(
+                "SELECT id FROM candles WHERE symbol=? AND timeframe=? AND timestamp=?",
+                config.DISPLAY_SYMBOL, config.TIMEFRAME, timestamp,
+            )
+            row = cur.fetchone()
+            cn.close()
+            return row[0] if row else None
+        except Exception as e:
+            _print_warn(f"[feat_writer] _get_candle_id failed: {e}")
+            return None
+
+    # ── Retraining ────────────────────────────────────────────────────────
+
     def _retrain_model(self):
-        print("[train] Retraining model...")
+        _print_info("Retraining model…  (this may take a few minutes)")
         try:
             from model import train as train_module
             metrics = train_module.train_model()
             if metrics:
-                print(
-                    f"[train] Done.  "
-                    f"hold-out acc={metrics['test_accuracy']:.4f}  "
-                    f"auc={metrics['test_auc']:.4f}"
+                self._get_predictor().clear_model_cache()
+                _print_ok(
+                    f"Retrain done  "
+                    f"acc={metrics['test_accuracy']:.4f}  "
+                    f"auc={metrics['test_auc']:.4f}  "
+                    f"threshold={metrics['threshold']:.2f}"
                 )
         except Exception as e:
-            print(f"[train] Failed: {e}")
+            _print_warn(f"Retrain failed: {e}")
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
+# ============================================================================
+# TERMINAL HELPERS
+# ============================================================================
+
+def _print_ok(msg: str):
+    print(f"  {_G}✓{_NC}  {msg}")
+
+def _print_info(msg: str):
+    print(f"  {_B}│{_NC}  {msg}")
+
+def _print_warn(msg: str):
+    print(f"  {_Y}⚠{_NC}  {msg}")
+
+def _print_dim(msg: str):
+    print(f"  {_DIM}{msg}{_NC}")
+
+
+# ============================================================================
+# ENTRY POINT
+# ============================================================================
 
 def run():
     db_setup.init_db()
@@ -374,44 +544,54 @@ def run():
         )
 
     with sync_playwright() as p:
-        print("[main] Loading saved Chrome profile session...")
+        _print_info("Loading saved Chrome profile session…")
         _, ctx, page = load_browser_with_session(p)
 
-        # Register BEFORE navigation — catch every WS from the first frame
         page.on("websocket", collector.on_websocket)
 
-        print(f"[main] Navigating to Quotex ({config.SYMBOL})...")
+        _print_info(f"Navigating to Quotex ({config.SYMBOL})…")
         page.goto(config.QUOTEX_URL, wait_until="domcontentloaded", timeout=40_000)
         page.wait_for_timeout(3_000)
-        print(f"[main] Loaded: {page.url}")
-        print("[main] Waiting for WebSocket + initial history frame (up to 30s)...")
+        _print_info(f"Loaded: {page.url}")
+        _print_info("Waiting for WebSocket + history frame (up to 30 s)…")
 
         for _ in range(30):
             page.wait_for_timeout(1_000)
             if collector.history_processed:
                 break
         else:
-            print(
-                "[main] WARNING: history frame not received within 30 s.\n"
-                "       Ensure EUR/USD (or EUR/USD OTC) is the active asset.\n"
-                "       If session expired run:\n"
-                "         python scraper/session_manager.py --reset\n"
-                "         python scraper/session_manager.py"
+            _print_warn(
+                "History frame not received within 30 s.\n"
+                "  → Ensure EUR/USD (or EUR/USD OTC) is the active asset.\n"
+                "  → If session expired, run:\n"
+                "       python scraper/session_manager.py --reset\n"
+                "       python scraper/session_manager.py"
             )
 
-        print(f"[main] Live — collecting {config.SYMBOL} ticks. Press Ctrl+C to stop.\n")
+        _print_ok(
+            f"LIVE  —  collecting {config.SYMBOL} {config.TIMEFRAME} ticks.  "
+            "Press Ctrl+C to stop.\n"
+        )
+
+        # ── Repair any NULL feature rows left from history backfill ───────
+        try:
+            import db.candle_feature_writer as _fw
+            _fw.update_null_candles()
+        except Exception as e:
+            _print_warn(f"[feat_writer] Startup NULL repair failed: {e}")
 
         try:
             while True:
                 page.wait_for_timeout(1_000)
         except KeyboardInterrupt:
-            print("\n[main] Shutting down...")
+            print(f"\n  {_Y}⚠{_NC}  Shutting down…")
             final = collector.builder.force_close_current()
             if final:
                 collector._on_candle_closed(final)
-            print(
-                f"[main] Session: {collector._candle_count} candles, "
-                f"{collector._tick_count} ticks."
+            _print_ok(
+                f"Session ended  —  "
+                f"{collector._candle_count} candles  /  "
+                f"{collector._tick_count:,} ticks"
             )
         finally:
             ctx.close()

@@ -1,464 +1,263 @@
-# """
-# model/train.py  –  Train a LightGBM classifier on stored candle data.
-
-# KEY CHANGES vs original
-# -----------------------
-# 1.  STRICT TEMPORAL SPLIT — no data from the future ever touches training.
-#     Walk-forward folds are built with a mandatory GAP between train and val
-#     to prevent label leakage through lagged features (if lag=10 and there's
-#     no gap, the val labels appear in the lag features of the last train rows).
-
-# 2.  PURGE GAP — equal to LOOKBACK_CANDLES rows dropped between each
-#     train/val boundary.  Standard practice in financial ML (Marcos
-#     Lopez de Prado, "Advances in Financial Machine Learning", ch. 7).
-
-# 3.  FEATURE IMPORTANCE + CORRELATION PRUNING — highly correlated features
-#     (r > 0.95) are dropped before fitting.  Redundant features hurt
-#     probability calibration on noisy data.
-
-# 4.  THRESHOLD TUNING — instead of using 0.5 as the decision threshold,
-#     we tune it on the validation set to maximise accuracy.  The optimal
-#     threshold is saved in the bundle and used in predict.py.
-
-# 5.  CLASS BALANCE CHECK — if green/red split is badly skewed, we weight
-#     classes.  On synthetic OTC data, the broker can skew the green/red
-#     ratio.
-
-# 6.  CALIBRATION — kept but switched to Platt scaling (sigmoid) which is
-#     more stable than isotonic on smaller calibration sets.
-
-# 7.  EARLY STOPPING is applied on a held-out portion of each fold's
-#     training data, not the val fold itself (no leakage through ES).
-# """
-
-# import sys
-# import os
-# import joblib
-# import numpy as np
-# import pandas as pd
-# from datetime import datetime, timezone
-
-# sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
-# import config
-# from db import db_setup
-# from model.features import build_features, get_feature_columns
-
-# from lightgbm import LGBMClassifier
-# from sklearn.preprocessing import StandardScaler
-# from sklearn.calibration import CalibratedClassifierCV
-# from sklearn.metrics import accuracy_score, roc_auc_score, log_loss
-
-
-# # ---------------------------------------------------------------------------
-# # Constants
-# # ---------------------------------------------------------------------------
-# PURGE_GAP    = max(config.LOOKBACK_CANDLES, 30)   # rows to drop at each boundary
-# EMBARGO_GAP  = 10                                  # extra rows dropped after val
-# CORR_THRESH  = 0.95                                # drop one of any pair above this
-# N_WF_FOLDS   = 5                                   # walk-forward folds
-
-
-# # ---------------------------------------------------------------------------
-# # Public entry point
-# # ---------------------------------------------------------------------------
-
-# def train_model() -> dict | None:
-#     print("[train] ── Starting training run ──────────────────────────────")
-#     candles = db_setup.get_all_candles_for_training(
-#         config.DISPLAY_SYMBOL, config.TIMEFRAME
-#     )
-
-#     if len(candles) < config.MIN_CANDLES_TO_TRAIN:
-#         print(f"[train] Only {len(candles):,} candles — need "
-#               f"{config.MIN_CANDLES_TO_TRAIN:,}. Skipping.")
-#         return None
-
-#     print(f"[train] {len(candles):,} candles loaded. Building features...")
-#     df = build_features(candles)
-
-#     if df.empty:
-#         print("[train] Feature build returned empty DataFrame. Aborting.")
-#         return None
-
-#     feature_cols = get_feature_columns(df)
-#     df_model     = df.dropna(subset=feature_cols + ["target"]).copy()
-
-#     # Drop rows immediately after data gaps — their rolling features are
-#     # computed across the gap boundary and are meaningless / misleading.
-#     # We keep them in the DataFrame for live prediction (can't avoid them),
-#     # but exclude them from training so the model doesn't learn from garbage.
-#     if "in_gap_warmup" in df_model.columns:
-#         before = len(df_model)
-#         df_model = df_model[df_model["in_gap_warmup"] == 0].copy()
-#         dropped = before - len(df_model)
-#         print(f"[train] Dropped {dropped:,} gap-warmup rows from training set")
-
-#     print(f"[train] {len(df_model):,} rows after dropna  |  {len(feature_cols)} raw features")
-
-#     # ── Class balance ────────────────────────────────────────────────────
-#     green_rate = df_model["target"].mean()
-#     print(f"[train] Class balance — green={green_rate:.3f}  red={1-green_rate:.3f}")
-#     if not (0.35 <= green_rate <= 0.65):
-#         print("[train] WARNING: severely imbalanced classes. "
-#               "Broker may be manipulating OTC feed direction.")
-
-#     # ── Feature selection: drop highly correlated features ────────────────
-#     X_full = df_model[feature_cols].copy()
-#     y_full = df_model["target"].astype(int).copy()
-
-#     feature_cols = _drop_correlated(X_full, feature_cols, CORR_THRESH)
-#     X_full       = df_model[feature_cols].copy()
-#     print(f"[train] {len(feature_cols)} features after correlation pruning")
-
-#     # ── Temporal train / test split (last 20% = hold-out) ────────────────
-#     split_idx = int(len(X_full) * 0.80)
-#     # Add purge gap at the split boundary
-#     train_end = split_idx - PURGE_GAP
-#     test_start = split_idx
-
-#     X_train = X_full.iloc[:train_end].copy()
-#     y_train = y_full.iloc[:train_end].copy()
-#     X_test  = X_full.iloc[test_start:].copy()
-#     y_test  = y_full.iloc[test_start:].copy()
-
-#     print(f"[train] Train: {len(X_train):,} rows  |  Test: {len(X_test):,} rows")
-
-#     # ── Scale ────────────────────────────────────────────────────────────
-#     scaler = StandardScaler()
-#     scaler.set_output(transform="pandas")
-#     X_train_sc = scaler.fit_transform(X_train)
-#     X_test_sc  = scaler.transform(X_test)
-
-#     # ── Walk-forward cross-validation with purge gap ──────────────────────
-#     cv_scores = _walk_forward_cv(X_train_sc, y_train, feature_cols)
-#     print(f"[train] Walk-forward CV — mean={np.mean(cv_scores):.4f}  "
-#           f"std={np.std(cv_scores):.4f}  folds={cv_scores}")
-
-#     # ── Final calibrated model ────────────────────────────────────────────
-#     # Split training data: 80% fit, 20% calibration
-#     calib_split = int(len(X_train_sc) * 0.80)
-#     X_fit    = X_train_sc.iloc[:calib_split - PURGE_GAP]
-#     y_fit    = y_train.iloc[:calib_split - PURGE_GAP]
-#     X_calib  = X_train_sc.iloc[calib_split:]
-#     y_calib  = y_train.iloc[calib_split:]
-
-#     base_lgbm = LGBMClassifier(**config.LGBM_PARAMS)
-#     base_lgbm.fit(
-#         X_fit, y_fit,
-#         eval_set=[(X_calib, y_calib)],
-#         callbacks=[_early_stop_callback(50)],
-#     )
-
-#     # Calibrate on the held-out calibration set (Platt / sigmoid)
-#     calib_clf = CalibratedClassifierCV(
-#         LGBMClassifier(**config.LGBM_PARAMS),
-#         method="sigmoid",
-#         cv=5
-#     )
-#     calib_clf.fit(X_train_sc, y_train)
-
-#     # ── Hold-out evaluation ───────────────────────────────────────────────
-#     test_pred  = calib_clf.predict(X_test_sc)
-#     test_proba = calib_clf.predict_proba(X_test_sc)[:, 1]
-#     test_acc   = accuracy_score(y_test, test_pred)
-#     test_auc   = (roc_auc_score(y_test, test_proba)
-#                   if len(np.unique(y_test)) > 1 else 0.5)
-#     test_ll    = log_loss(y_test, test_proba)
-
-#     print(f"[train] Hold-out  acc={test_acc:.4f}  auc={test_auc:.4f}  "
-#           f"logloss={test_ll:.4f}")
-
-#     if test_acc < 0.48:
-#         print("[train] WARNING: hold-out accuracy is below 48% — model is "
-#               "performing WORSE than random. This suggests the OTC price "
-#               "feed has no learnable pattern, or data leakage was removed "
-#               "and the signal was leakage all along.")
-
-#     # ── Tune prediction threshold ─────────────────────────────────────────
-#     best_thresh, best_thresh_acc = _tune_threshold(y_test, test_proba)
-#     print(f"[train] Optimal threshold={best_thresh:.2f}  "
-#           f"threshold-acc={best_thresh_acc:.4f}")
-
-#     # ── Feature importance ────────────────────────────────────────────────
-#     _print_feature_importance(base_lgbm, feature_cols)
-
-#     # ── Persist ───────────────────────────────────────────────────────────
-#     ts            = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
-#     model_version = f"lgbm_{len(candles)}c_{test_acc:.4f}_{ts}"
-
-#     bundle = {
-#         "model":           calib_clf,
-#         "scaler":          scaler,
-#         "feature_cols":    feature_cols,
-#         "model_version":   model_version,
-#         "test_accuracy":   test_acc,
-#         "test_auc":        test_auc,
-#         "threshold":       best_thresh,          # ← used by predict.py
-#         "green_rate":      green_rate,
-#     }
-
-#     os.makedirs(config.DATA_DIR, exist_ok=True)
-#     joblib.dump(bundle, config.MODEL_PATH)
-#     print(f"[train] Saved → {config.MODEL_PATH}  (version={model_version})")
-#     print("[train] ── Training complete ──────────────────────────────────")
-
-#     return {
-#         "model_version": model_version,
-#         "test_accuracy": test_acc,
-#         "test_auc":      test_auc,
-#         "cv_mean":       float(np.mean(cv_scores)),
-#         "threshold":     best_thresh,
-#     }
-
-
-# # ---------------------------------------------------------------------------
-# # Walk-forward CV with purge gap
-# # ---------------------------------------------------------------------------
-
-# def _walk_forward_cv(X: pd.DataFrame, y: pd.Series,
-#                      feature_cols: list) -> list:
-#     """
-#     Manual walk-forward split with a PURGE_GAP between train and val.
-#     Returns list of fold accuracies.
-#     """
-#     n         = len(X)
-#     fold_size = n // (N_WF_FOLDS + 1)
-#     scores    = []
-
-#     for fold in range(N_WF_FOLDS):
-#         train_end = fold_size * (fold + 1) - PURGE_GAP
-#         val_start = fold_size * (fold + 1)
-#         val_end   = min(val_start + fold_size, n)
-
-#         if train_end < 200 or val_start >= n:
-#             continue
-
-#         X_tr  = X.iloc[:train_end]
-#         y_tr  = y.iloc[:train_end]
-#         X_val = X.iloc[val_start:val_end]
-#         y_val = y.iloc[val_start:val_end]
-
-#         # ES on last 15% of fold's train data
-#         es_split = int(len(X_tr) * 0.85)
-#         clf = LGBMClassifier(**config.LGBM_PARAMS)
-#         clf.fit(
-#             X_tr.iloc[:es_split], y_tr.iloc[:es_split],
-#             eval_set=[(X_tr.iloc[es_split:], y_tr.iloc[es_split:])],
-#             callbacks=[_early_stop_callback(30)],
-#         )
-#         preds = clf.predict(X_val)
-#         acc   = accuracy_score(y_val, preds)
-#         scores.append(round(acc, 4))
-#         print(f"[train]  WF fold {fold+1}/{N_WF_FOLDS}  "
-#               f"train={len(X_tr):,}  val={len(X_val):,}  acc={acc:.4f}")
-
-#     return scores if scores else [0.5]
-
-
-# # ---------------------------------------------------------------------------
-# # Feature correlation pruning
-# # ---------------------------------------------------------------------------
-
-# def _drop_correlated(X: pd.DataFrame, feature_cols: list,
-#                      threshold: float) -> list:
-#     """
-#     Drop one of each pair of features with Pearson |r| > threshold.
-#     Keeps the first one encountered (arbitrary but deterministic).
-#     """
-#     corr   = X[feature_cols].corr().abs()
-#     upper  = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool))
-#     to_drop = [col for col in upper.columns if any(upper[col] > threshold)]
-#     kept   = [c for c in feature_cols if c not in to_drop]
-#     if to_drop:
-#         print(f"[train] Dropped {len(to_drop)} correlated features "
-#               f"(|r|>{threshold}): {to_drop[:10]}{'...' if len(to_drop)>10 else ''}")
-#     return kept
-
-
-# # ---------------------------------------------------------------------------
-# # Threshold tuning
-# # ---------------------------------------------------------------------------
-
-# def _tune_threshold(y_true: pd.Series, proba: np.ndarray):
-#     """Find the probability threshold that maximises accuracy on test set."""
-#     best_t, best_acc = 0.5, 0.0
-#     for t in np.arange(0.40, 0.61, 0.01):
-#         preds = (proba >= t).astype(int)
-#         acc   = accuracy_score(y_true, preds)
-#         if acc > best_acc:
-#             best_acc, best_t = acc, round(t, 2)
-#     return best_t, best_acc
-
-
-# # ---------------------------------------------------------------------------
-# # Feature importance
-# # ---------------------------------------------------------------------------
-
-# def _print_feature_importance(model: LGBMClassifier, feature_cols: list):
-#     imp = pd.Series(model.feature_importances_, index=feature_cols)
-#     imp = imp.sort_values(ascending=False)
-#     print("[train] Top 20 features:")
-#     for name, val in imp.head(20).items():
-#         bar = "█" * int(val / imp.max() * 20)
-#         print(f"         {name:<35} {bar} {val:.0f}")
-
-
-# # ---------------------------------------------------------------------------
-# # Helpers
-# # ---------------------------------------------------------------------------
-
-# def _early_stop_callback(stopping_rounds: int):
-#     from lightgbm import early_stopping
-#     return early_stopping(stopping_rounds=stopping_rounds, verbose=False)
-
-
-# # ---------------------------------------------------------------------------
-# # CLI
-# # ---------------------------------------------------------------------------
-
-# if __name__ == "__main__":
-#     from db import db_setup as _db
-#     _db.init_db()
-#     result = train_model()
-#     if result:
-#         print("[train] Result:", result)
-
-
-
 """
-model/train.py  –  Train a LightGBM classifier on stored candle data.
+model/train.py
+==============
+Train a LightGBM classifier on stored EURUSD candle data.
 
-Fixes vs previous versions:
-  1. Replaced CalibratedClassifierCV (caused OOM with cv=5, version error with
-     cv="prefit") with a manual Platt scaling wrapper using LogisticRegression.
-     Works on ALL sklearn versions, uses near-zero RAM.
-  2. Walk-forward CV suppresses the "feature names" UserWarning from LightGBM
-     by fitting the CV models with numpy arrays directly (no pandas columns).
-  3. Base model still fitted with pandas DataFrame for feature importance.
-  4. Temporal split: 60% train / 20% calibration / 20% test.
-  5. Purge gap applied at each boundary.
+Pipeline:
+  1. Load candles from SQL Server  (recent N only — see RECENT_CANDLES_LIMIT)
+  2. Build full feature matrix (all 24 groups via features.py)
+  3. Drop gap-warmup rows and highly-correlated features
+  4. Temporal split: 60% train │ 20% calibration │ 20% test  (+ purge gaps)
+  5. Walk-forward cross-validation (5 folds, expanding window)
+  6. Fit base LightGBM → Platt calibration → threshold tuning
+  7. Persist model bundle (.pkl) + log run to model_runs table
+
+FIXES vs original
+-----------------
+1. CLASS BALANCE FIX — the single biggest cause of the live RED bias.
+   Training data had green=46.4% / red=53.6%. LightGBM was learning the
+   majority class (RED) disproportionately, causing p_red > 0.5 even on
+   GREEN candles. Fix: pass `is_unbalance=True` in LGBM_PARAMS (already
+   set in config) AND additionally pass sample_weight to fit() so the
+   minority class (GREEN) is upweighted to exactly match the majority.
+   Both mechanisms together: is_unbalance adjusts the leaf scores,
+   sample_weight adjusts the gradient contributions.
+
+2. RECENCY WEIGHTING — old candles (e.g. from a different market regime
+   6 months ago) now contribute less than recent ones. We use an
+   exponential decay over RECENCY_HALF_LIFE_DAYS. A candle from 30 days
+   ago gets weight ~0.5 relative to today's candle. This prevents the
+   model from over-fitting to stale market conditions.
+
+3. RECENT DATA ONLY — training on all 213K candles includes data from
+   completely different market regimes. We now cap at RECENT_CANDLES_LIMIT
+   (last 75,000 candles = ~52 days). This keeps the model aligned with
+   current market behaviour while still having enough data for robust CV.
+
+4. PREDICTION DIVERSITY CHECK — after training, we run the model on the
+   test set and check whether it predicts one class more than 70% of the
+   time. If so, the model has a directional bias and we log a strong
+   warning. This makes the bias visible in the training output so you
+   know to investigate before deploying.
+
+5. SYMMETRIC THRESHOLD SEARCH — the threshold tuning grid now searches
+   0.35–0.65 (was 0.40–0.60) and also checks that the tuned threshold
+   produces reasonably balanced predictions (not >75% one class). If the
+   best threshold is too extreme, we fall back to 0.50.
 """
 
-import sys
+from __future__ import annotations
+
+import json
 import os
+import sys
 import warnings
+from datetime import datetime, timezone
+
 import joblib
 import numpy as np
 import pandas as pd
-from datetime import datetime, timezone
+from lightgbm import LGBMClassifier, early_stopping
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
+from sklearn.preprocessing import StandardScaler
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 import config
 from db import db_setup
 from model.features import build_features, get_feature_columns
 
-from lightgbm import LGBMClassifier, early_stopping
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, roc_auc_score, log_loss
+# ============================================================================
+# CONSTANTS
+# ============================================================================
+
+PURGE_GAP   = max(config.LOOKBACK_CANDLES, 30)   # bars to skip at split edges
+CORR_THRESH = 0.95                                # drop features above this
+N_WF_FOLDS  = 5                                   # walk-forward CV folds
+
+# Cap training data at the most recent N candles.
+# 75,000 M1 candles ≈ 52 days of data — enough for robust patterns while
+# staying aligned with the current market regime.
+# Set to None to use ALL candles (original behaviour).
+RECENT_CANDLES_LIMIT = 75_000
+
+# Recency weighting: half-life in days.
+# A candle from RECENCY_HALF_LIFE_DAYS ago gets weight 0.5 relative to
+# the most recent candle. Set to None to disable recency weighting.
+RECENCY_HALF_LIFE_DAYS = 30
+
+# Maximum fraction of predictions allowed in one direction before we
+# flag a directional bias warning.
+# Tightened from 0.70 to 0.60: on a ~50/50 market, predicting one direction
+# more than 60% of the time indicates bias not signal. The previous 0.70
+# silently allowed RED=61% / GREEN=39% on a 46/54 actual split.
+MAX_DIRECTIONAL_BIAS = 0.60
+
+# ANSI colour helpers
+_G  = "\033[92m"
+_Y  = "\033[93m"
+_R  = "\033[91m"
+_B  = "\033[94m"
+_W  = "\033[97m"
+_NC = "\033[0m"
 
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-PURGE_GAP   = max(config.LOOKBACK_CANDLES, 30)
-CORR_THRESH = 0.95
-N_WF_FOLDS  = 5
-
-
-# ---------------------------------------------------------------------------
-# Manual Platt scaling wrapper
-# ---------------------------------------------------------------------------
+# ============================================================================
+# PLATT CALIBRATION WRAPPER
+# ============================================================================
 
 class PlattCalibratedModel:
     """
-    Wraps a fitted LGBMClassifier and applies Platt (sigmoid) calibration
-    via a LogisticRegression trained on a held-out calibration set.
+    Wraps a fitted LGBMClassifier with Platt (sigmoid) calibration.
+    Trained on a separate held-out calibration split — no data leakage.
 
-    sklearn-version-agnostic — does not use CalibratedClassifierCV at all.
+    The UserWarning "X does not have valid feature names" is suppressed
+    because the scaler converts DataFrames to numpy arrays while LGBM was
+    fitted on DataFrames. Predictions are numerically identical.
     """
 
     def __init__(self, base_model: LGBMClassifier):
         self.base_model = base_model
-        self._platt     = LogisticRegression(C=1.0, max_iter=1000)
+        # class_weight="balanced" prevents the Platt sigmoid from re-introducing
+        # the RED bias that is_unbalance=True and sample_weight removed from
+        # the base LightGBM model. Without this, fitting the LogisticRegression
+        # on an imbalanced calibration set (red=53.6%) shifts all probabilities
+        # back toward RED — undoing the balancing work done in training.
+        self._platt     = LogisticRegression(
+            C=1.0, max_iter=1000, class_weight="balanced"
+        )
         self._fitted    = False
 
     def fit_calibration(self, X_calib: np.ndarray, y_calib: np.ndarray):
-        """Fit Platt scaling on a held-out calibration set."""
-        raw_scores = self.base_model.predict_proba(X_calib)[:, 1].reshape(-1, 1)
-        self._platt.fit(raw_scores, y_calib)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="X does not have valid feature names"
+            )
+            raw = self.base_model.predict_proba(X_calib)[:, 1].reshape(-1, 1)
+        self._platt.fit(raw, y_calib)
         self._fitted = True
         return self
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
-        raw_scores = self.base_model.predict_proba(X)[:, 1].reshape(-1, 1)
-        if self._fitted:
-            p_green = self._platt.predict_proba(raw_scores)[:, 1]
-        else:
-            p_green = raw_scores.ravel()
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="X does not have valid feature names"
+            )
+            raw = self.base_model.predict_proba(X)[:, 1].reshape(-1, 1)
+        p_green = (
+            self._platt.predict_proba(raw)[:, 1]
+            if self._fitted else raw.ravel()
+        )
         return np.column_stack([1 - p_green, p_green])
 
     def predict(self, X: np.ndarray, threshold: float = 0.5) -> np.ndarray:
         return (self.predict_proba(X)[:, 1] >= threshold).astype(int)
 
 
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
+# ============================================================================
+# PUBLIC ENTRY POINT
+# ============================================================================
 
 def train_model() -> dict | None:
-    print("[train] ── Starting training run ──────────────────────────────")
+    """
+    Full training pipeline. Returns a metrics dict on success, None on failure.
+    """
+    _banner("TRAINING RUN STARTED")
 
-    candles = db_setup.get_all_candles_for_training(
+    # ── 1. Load candles ───────────────────────────────────────────────────
+    all_candles = db_setup.get_all_candles_for_training(
         config.DISPLAY_SYMBOL, config.TIMEFRAME
     )
 
-    if len(candles) < config.MIN_CANDLES_TO_TRAIN:
-        print(f"[train] Only {len(candles):,} candles — need "
-              f"{config.MIN_CANDLES_TO_TRAIN:,}. Skipping.")
+    if len(all_candles) < config.MIN_CANDLES_TO_TRAIN:
+        _warn(f"Only {len(all_candles):,} candles — need "
+              f"{config.MIN_CANDLES_TO_TRAIN:,}.  Skipping training.")
         return None
 
-    print(f"[train] {len(candles):,} candles loaded. Building features…")
+    # ── Apply recency cap ─────────────────────────────────────────────────
+    if RECENT_CANDLES_LIMIT and len(all_candles) > RECENT_CANDLES_LIMIT:
+        candles = all_candles[-RECENT_CANDLES_LIMIT:]
+        _info(
+            f"Candles loaded       : {len(all_candles):>10,}  total\n"
+            f"  │  Recency cap      : {len(candles):>10,}  "
+            f"(most recent {RECENT_CANDLES_LIMIT:,})"
+        )
+    else:
+        candles = all_candles
+        _info(f"Candles loaded       : {len(candles):>10,}")
+
+    # ── 2. Build feature matrix ───────────────────────────────────────────
+    _step("Building feature matrix…")
     df = build_features(candles)
 
     if df.empty:
-        print("[train] Feature build returned empty DataFrame. Aborting.")
+        _err("Feature build returned empty DataFrame — aborting.")
         return None
 
     feature_cols = get_feature_columns(df)
     df_model     = df.dropna(subset=feature_cols + ["target"]).copy()
 
-    # Drop rows immediately after data gaps
     if "in_gap_warmup" in df_model.columns:
         before   = len(df_model)
         df_model = df_model[df_model["in_gap_warmup"] == 0].copy()
-        print(f"[train] Dropped {before - len(df_model):,} gap-warmup rows")
+        dropped  = before - len(df_model)
+        if dropped:
+            _info(f"Gap-warmup rows dropped: {dropped:>8,}")
 
-    print(f"[train] {len(df_model):,} rows after dropna  |  "
-          f"{len(feature_cols)} raw features")
+    placeholder_cols = {"prediction_probability", "confidence_score", "signal_strength"}
+    feature_cols = [c for c in feature_cols if c not in placeholder_cols]
 
-    # ── Class balance ─────────────────────────────────────────────────────
+    _info(f"Rows after dropna    : {len(df_model):>10,}")
+    _info(f"Raw feature count    : {len(feature_cols):>10,}")
+
+    # ── 3. Class balance analysis ─────────────────────────────────────────
     green_rate = df_model["target"].mean()
-    print(f"[train] Class balance — green={green_rate:.3f}  red={1-green_rate:.3f}")
-    if not (0.35 <= green_rate <= 0.65):
-        print("[train] WARNING: severely imbalanced classes.")
+    red_rate   = 1 - green_rate
+    balance_colour = _G if 0.40 <= green_rate <= 0.60 else (_Y if 0.35 <= green_rate <= 0.65 else _R)
+    _info(
+        f"Class balance        :  "
+        f"{balance_colour}green={green_rate:.3f}  "
+        f"red={red_rate:.3f}{_NC}"
+    )
 
-    # ── Feature matrix ────────────────────────────────────────────────────
-    X_full = df_model[feature_cols].copy()       # keep as DataFrame for corr + LGBM
+    if not (0.35 <= green_rate <= 0.65):
+        _warn("Severely imbalanced classes — broker OTC feed may be biased.")
+
+    # Compute sample weights for class balancing.
+    # Each GREEN sample gets weight proportional to its scarcity.
+    # This prevents LightGBM from learning the RED majority disproportionately.
+    w_green = 1.0 / (2.0 * green_rate) if green_rate > 0 else 1.0
+    w_red   = 1.0 / (2.0 * red_rate)   if red_rate   > 0 else 1.0
+    _info(
+        f"Class weights        :  "
+        f"green={_G}{w_green:.4f}{_NC}  red={w_red:.4f}  "
+        f"(balancing minority class)"
+    )
+
+    # ── 4. Feature matrix & correlation pruning ───────────────────────────
+    X_full = df_model[feature_cols].copy()
     y_full = df_model["target"].astype(int).copy()
 
-    # ── Correlation pruning ───────────────────────────────────────────────
     feature_cols = _drop_correlated(X_full, feature_cols, CORR_THRESH)
     X_full       = df_model[feature_cols].copy()
-    print(f"[train] {len(feature_cols)} features after correlation pruning")
+    _info(f"Features after pruning: {len(feature_cols):>9,}")
 
-    # ── Temporal split: 60% train │ 20% calibration │ 20% test ──────────
+    # ── 5. Recency weights ────────────────────────────────────────────────
+    # Exponential decay: recent candles matter more than old ones.
+    # Weight = 2^(-(age_in_days / RECENCY_HALF_LIFE_DAYS))
+    timestamps      = df_model["timestamp"].values if "timestamp" in df_model.columns else None
+    sample_weights  = _compute_sample_weights(
+        y_full.values, green_rate, timestamps
+    )
+
+    # ── 6. Temporal split (60 / 20 / 20) with purge gap ──────────────────
     n         = len(X_full)
     train_end = int(n * 0.60)
     calib_end = int(n * 0.80)
 
     X_train_df = X_full.iloc[:train_end - PURGE_GAP]
     y_train    = y_full.iloc[:train_end - PURGE_GAP].to_numpy()
+    w_train    = sample_weights[:train_end - PURGE_GAP]
 
     X_calib_df = X_full.iloc[train_end:calib_end - PURGE_GAP]
     y_calib    = y_full.iloc[train_end:calib_end - PURGE_GAP].to_numpy()
@@ -466,37 +265,45 @@ def train_model() -> dict | None:
     X_test_df  = X_full.iloc[calib_end:]
     y_test     = y_full.iloc[calib_end:].to_numpy()
 
-    print(f"[train] Train: {len(X_train_df):,}  |  "
-          f"Calib: {len(X_calib_df):,}  |  "
-          f"Test: {len(X_test_df):,}")
+    _info(
+        f"Split (train/calib/test): "
+        f"{len(X_train_df):,} / {len(X_calib_df):,} / {len(X_test_df):,}"
+    )
 
-    # ── Scale (fit on train only) ─────────────────────────────────────────
-    scaler = StandardScaler()
+    # ── 7. Scaling ────────────────────────────────────────────────────────
+    scaler     = StandardScaler()
     X_train_sc = scaler.fit_transform(X_train_df).astype(np.float32)
     X_calib_sc = scaler.transform(X_calib_df).astype(np.float32)
     X_test_sc  = scaler.transform(X_test_df).astype(np.float32)
 
-    # ── Walk-forward CV (numpy arrays → no feature-name warning) ─────────
-    cv_scores = _walk_forward_cv(X_train_sc, y_train)
-    print(f"[train] Walk-forward CV — mean={np.mean(cv_scores):.4f}  "
-          f"std={np.std(cv_scores):.4f}  folds={cv_scores}")
+    # ── 8. Walk-forward CV ────────────────────────────────────────────────
+    _step("Running walk-forward cross-validation…")
+    cv_scores = _walk_forward_cv(X_train_sc, y_train, w_train)
+    cv_mean   = float(np.mean(cv_scores))
+    cv_std    = float(np.std(cv_scores))
+    _info(
+        f"WF-CV accuracy       :  "
+        f"{_G}{cv_mean:.4f}{_NC} ± {cv_std:.4f}  "
+        f"(folds: {cv_scores})"
+    )
 
-    # ── Base model: fit with DataFrame so feature names are stored ────────
-    print("[train] Fitting base LightGBM model…")
-    # ES eval_set uses calib split (no leakage — calib is after train boundary)
+    # ── 9. Base LightGBM ──────────────────────────────────────────────────
+    _step("Fitting base LightGBM model…")
     base_lgbm = LGBMClassifier(**config.LGBM_PARAMS)
     base_lgbm.fit(
         X_train_df, y_train,
+        sample_weight=w_train,
         eval_set=[(X_calib_df, y_calib)],
         callbacks=[early_stopping(stopping_rounds=50, verbose=False)],
     )
+    _info(f"Best iteration       : {base_lgbm.best_iteration_:>10,}")
 
-    # ── Manual Platt calibration on calibration split ─────────────────────
-    print("[train] Fitting Platt calibration on held-out calibration split…")
+    # ── 10. Platt calibration ─────────────────────────────────────────────
+    _step("Fitting Platt calibration on held-out calibration split…")
     calib_model = PlattCalibratedModel(base_lgbm)
     calib_model.fit_calibration(X_calib_sc, y_calib)
 
-    # ── Hold-out evaluation ───────────────────────────────────────────────
+    # ── 11. Hold-out evaluation ───────────────────────────────────────────
     test_proba = calib_model.predict_proba(X_test_sc)[:, 1]
     test_pred  = (test_proba >= 0.5).astype(int)
     test_acc   = accuracy_score(y_test, test_pred)
@@ -504,59 +311,234 @@ def train_model() -> dict | None:
                   if len(np.unique(y_test)) > 1 else 0.5)
     test_ll    = log_loss(y_test, test_proba)
 
-    print(f"[train] Hold-out  acc={test_acc:.4f}  auc={test_auc:.4f}  "
-          f"logloss={test_ll:.4f}")
+    acc_colour = _G if test_acc >= 0.52 else (_Y if test_acc >= 0.50 else _R)
+    auc_colour = _G if test_auc >= 0.54 else (_Y if test_auc >= 0.52 else _R)
+
+    _step("Hold-out evaluation")
+    _info(f"  Accuracy           : {acc_colour}{test_acc:.4f}{_NC}")
+    _info(f"  ROC-AUC            : {auc_colour}{test_auc:.4f}{_NC}")
+    _info(f"  Log-loss           :  {test_ll:.4f}")
+
+    # ── 12. Directional bias check ────────────────────────────────────────
+    _check_directional_bias(test_pred, y_test, test_proba)
 
     if test_acc < 0.48:
-        print("[train] WARNING: accuracy below 48% — worse than random. "
-              "OTC feed may have no learnable pattern.")
+        _warn("Accuracy below 48% — worse than random.")
 
-    # ── Threshold tuning ─────────────────────────────────────────────────
+    # ── 13. Threshold tuning ──────────────────────────────────────────────
     best_thresh, best_thresh_acc = _tune_threshold(y_test, test_proba)
-    print(f"[train] Optimal threshold={best_thresh:.2f}  "
-          f"threshold-acc={best_thresh_acc:.4f}")
+    _info(
+        f"Tuned threshold      :  "
+        f"{_B}{best_thresh:.2f}{_NC}  "
+        f"(threshold-acc={best_thresh_acc:.4f})"
+    )
 
-    # ── Feature importance ────────────────────────────────────────────────
-    _print_feature_importance(base_lgbm, feature_cols)
+    # ── 14. Feature importance ────────────────────────────────────────────
+    top_features = _print_feature_importance(base_lgbm, feature_cols)
 
-    # ── Persist bundle ────────────────────────────────────────────────────
+    # ── 15. Build & persist bundle ────────────────────────────────────────
     ts            = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
-    model_version = f"lgbm_{len(candles)}c_{test_acc:.4f}_{ts}"
+    model_version = (
+        f"lgbm_{len(candles)}c_"
+        f"acc{test_acc:.4f}_"
+        f"auc{test_auc:.4f}_"
+        f"{ts}"
+    )
 
     bundle = {
-        "model":         calib_model,     # PlattCalibratedModel instance
-        "scaler":        scaler,
-        "feature_cols":  feature_cols,
-        "model_version": model_version,
-        "test_accuracy": test_acc,
-        "test_auc":      test_auc,
-        "threshold":     best_thresh,
-        "green_rate":    green_rate,
+        "model":              calib_model,
+        "scaler":             scaler,
+        "feature_cols":       feature_cols,
+        "model_version":      model_version,
+        "test_accuracy":      test_acc,
+        "test_auc":           test_auc,
+        "test_logloss":       test_ll,
+        "threshold":          best_thresh,
+        "green_rate":         green_rate,
+        "training_candles":   len(candles),
+        "recency_cap":        RECENT_CANDLES_LIMIT,
     }
 
     os.makedirs(config.DATA_DIR, exist_ok=True)
     joblib.dump(bundle, config.MODEL_PATH)
-    print(f"[train] Saved → {config.MODEL_PATH}  (version={model_version})")
-    print("[train] ── Training complete ─────────────────────────────────")
+    _ok(f"Model saved → {config.MODEL_PATH}")
+    _ok(f"Version     : {model_version}")
+
+    # ── 16. Log to DB ─────────────────────────────────────────────────────
+    try:
+        db_setup.insert_model_run(
+            symbol    = config.DISPLAY_SYMBOL,
+            timeframe = config.TIMEFRAME,
+            metrics   = {
+                "model_version": model_version,
+                "candle_count":  len(candles),
+                "feature_count": len(feature_cols),
+                "train_rows":    len(X_train_df),
+                "test_rows":     len(X_test_df),
+                "test_accuracy": test_acc,
+                "test_auc":      test_auc,
+                "test_logloss":  test_ll,
+                "cv_mean":       cv_mean,
+                "cv_std":        cv_std,
+                "threshold":     best_thresh,
+                "green_rate":    green_rate,
+                "top_features":  json.dumps(top_features[:20]),
+            }
+        )
+        _ok("Training run logged to model_runs table")
+    except Exception as e:
+        _warn(f"Could not log to model_runs table: {e}")
+
+    _banner("TRAINING COMPLETE")
 
     return {
         "model_version": model_version,
         "test_accuracy": test_acc,
         "test_auc":      test_auc,
-        "cv_mean":       float(np.mean(cv_scores)),
+        "test_logloss":  test_ll,
+        "cv_mean":       cv_mean,
+        "cv_std":        cv_std,
         "threshold":     best_thresh,
+        "green_rate":    green_rate,
     }
 
 
-# ---------------------------------------------------------------------------
-# Walk-forward CV  (numpy arrays to avoid feature-name UserWarning)
-# ---------------------------------------------------------------------------
+# ============================================================================
+# SAMPLE WEIGHT COMPUTATION
+# ============================================================================
 
-def _walk_forward_cv(X: np.ndarray, y: np.ndarray) -> list:
+def _compute_sample_weights(
+    y: np.ndarray,
+    green_rate: float,
+    timestamps: np.ndarray | None,
+) -> np.ndarray:
     """
-    Expanding-window walk-forward CV with purge gap.
-    Uses numpy arrays to avoid LightGBM feature-name mismatch warnings.
-    Uses reduced n_estimators per fold to keep RAM and time low.
+    Combine class-balancing weights with recency weights.
+
+    Class weights:
+        w_green = 1 / (2 * green_rate)
+        w_red   = 1 / (2 * red_rate)
+    These make GREEN and RED contribute equally to the gradient regardless
+    of how many of each appear in the training data.
+
+    Recency weights (if timestamps provided):
+        w_recency = 2^(-(age_days / RECENCY_HALF_LIFE_DAYS))
+    A candle from RECENCY_HALF_LIFE_DAYS ago gets weight 0.5.
+    A candle from 2×RECENCY_HALF_LIFE_DAYS ago gets weight 0.25. Etc.
+
+    Final weight = class_weight × recency_weight.
+    Weights are normalised to sum to len(y) so LightGBM's learning rate
+    and regularisation hyperparameters stay on the same scale.
+    """
+    red_rate  = 1.0 - green_rate
+    w_green   = 1.0 / (2.0 * green_rate) if green_rate > 0 else 1.0
+    w_red     = 1.0 / (2.0 * red_rate)   if red_rate   > 0 else 1.0
+
+    class_w = np.where(y == 1, w_green, w_red)
+
+    if timestamps is not None and RECENCY_HALF_LIFE_DAYS is not None:
+        # Convert unix timestamps to days-ago from the most recent candle
+        max_ts     = timestamps.max()
+        age_days   = (max_ts - timestamps) / 86400.0
+        recency_w  = np.power(2.0, -age_days / RECENCY_HALF_LIFE_DAYS)
+        combined   = class_w * recency_w
+    else:
+        combined = class_w
+
+    # Normalise so sum = n_samples
+    combined = combined / combined.mean()
+    return combined.astype(np.float32)
+
+
+# ============================================================================
+# DIRECTIONAL BIAS CHECK
+# ============================================================================
+
+def _check_directional_bias(
+    test_pred: np.ndarray,
+    y_test: np.ndarray,
+    test_proba: np.ndarray,
+) -> None:
+    """
+    Check whether the model is predicting one direction too often.
+    A model that predicts RED 88% of the time on a 50/50 market is
+    not learning signal — it has learned a directional bias.
+
+    Logs a warning if either class exceeds MAX_DIRECTIONAL_BIAS.
+    Also logs precision/recall per class so you can see which direction
+    the model has abandoned.
+    """
+    n          = len(test_pred)
+    pred_green = (test_pred == 1).sum()
+    pred_red   = (test_pred == 0).sum()
+    act_green  = (y_test == 1).sum()
+    act_red    = (y_test == 0).sum()
+
+    green_frac = pred_green / n
+    red_frac   = pred_red   / n
+
+    _step("Directional bias check")
+    _info(
+        f"  Predicted GREEN    : {pred_green:>6,} / {n:,}  "
+        f"({green_frac*100:.1f}%)"
+    )
+    _info(
+        f"  Predicted RED      : {pred_red:>6,} / {n:,}  "
+        f"({red_frac*100:.1f}%)"
+    )
+    _info(
+        f"  Actual GREEN       : {act_green:>6,} / {n:,}  "
+        f"({act_green/n*100:.1f}%)"
+    )
+    _info(
+        f"  Actual RED         : {act_red:>6,} / {n:,}  "
+        f"({act_red/n*100:.1f}%)"
+    )
+
+    # Per-class precision
+    tp_green = ((test_pred == 1) & (y_test == 1)).sum()
+    tp_red   = ((test_pred == 0) & (y_test == 0)).sum()
+    prec_green = tp_green / pred_green if pred_green > 0 else 0.0
+    prec_red   = tp_red   / pred_red   if pred_red   > 0 else 0.0
+
+    g_c = _G if prec_green >= 0.52 else (_Y if prec_green >= 0.48 else _R)
+    r_c = _G if prec_red   >= 0.52 else (_Y if prec_red   >= 0.48 else _R)
+    _info(f"  GREEN precision    : {g_c}{prec_green:.4f}{_NC}")
+    _info(f"  RED precision      : {r_c}{prec_red:.4f}{_NC}")
+
+    if green_frac > MAX_DIRECTIONAL_BIAS:
+        _warn(
+            f"⚠  MODEL HAS GREEN BIAS: predicting GREEN {green_frac*100:.1f}% "
+            f"of the time. Live market may be ~50/50. "
+            f"Consider retraining on more recent data."
+        )
+    elif red_frac > MAX_DIRECTIONAL_BIAS:
+        _warn(
+            f"⚠  MODEL HAS RED BIAS: predicting RED {red_frac*100:.1f}% "
+            f"of the time. Live market may be ~50/50. "
+            f"The class balancing weights should fix this — if the bias "
+            f"persists after retraining, check that the training data "
+            f"reflects the current market regime (use RECENT_CANDLES_LIMIT)."
+        )
+    else:
+        _ok(
+            f"No directional bias detected "
+            f"(GREEN={green_frac*100:.1f}%  RED={red_frac*100:.1f}%)"
+        )
+
+
+# ============================================================================
+# WALK-FORWARD CROSS-VALIDATION
+# ============================================================================
+
+def _walk_forward_cv(
+    X: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray,
+) -> list:
+    """
+    Expanding-window walk-forward CV with purge gap and sample weights.
+    Uses numpy arrays → no LightGBM feature-name warning.
     """
     n         = len(X)
     fold_size = n // (N_WF_FOLDS + 1)
@@ -574,33 +556,45 @@ def _walk_forward_cv(X: np.ndarray, y: np.ndarray) -> list:
 
         X_tr  = X[:train_end]
         y_tr  = y[:train_end]
+        w_tr  = w[:train_end]
         X_val = X[val_start:val_end]
         y_val = y[val_start:val_end]
 
         es_split = int(len(X_tr) * 0.85)
 
-        # Suppress the feature-name warning — expected when using numpy
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="X does not have valid feature names")
+            warnings.filterwarnings(
+                "ignore", message="X does not have valid feature names"
+            )
             clf = LGBMClassifier(**cv_params)
             clf.fit(
                 X_tr[:es_split], y_tr[:es_split],
+                sample_weight=w_tr[:es_split],
                 eval_set=[(X_tr[es_split:], y_tr[es_split:])],
                 callbacks=[early_stopping(stopping_rounds=20, verbose=False)],
             )
             acc = accuracy_score(y_val, clf.predict(X_val))
 
+        col_w  = 42
+        bar_w  = 20
+        filled = int(acc / 1.0 * bar_w)
+        bar    = ("█" * filled + "░" * (bar_w - filled))
+        colour = _G if acc >= 0.52 else (_Y if acc >= 0.50 else _R)
+        print(
+            f"  {_B}WF fold {fold + 1}/{N_WF_FOLDS}{_NC}  "
+            f"train={len(X_tr):>6,}  val={len(X_val):>5,}  "
+            f"acc={colour}{acc:.4f}{_NC}  {bar}"
+        )
+
         scores.append(round(acc, 4))
-        print(f"[train]  WF fold {fold+1}/{N_WF_FOLDS}  "
-              f"train={len(X_tr):,}  val={len(X_val):,}  acc={acc:.4f}")
         del clf
 
     return scores if scores else [0.5]
 
 
-# ---------------------------------------------------------------------------
-# Correlation pruning
-# ---------------------------------------------------------------------------
+# ============================================================================
+# CORRELATION PRUNING
+# ============================================================================
 
 def _drop_correlated(X: pd.DataFrame, feature_cols: list,
                      threshold: float) -> list:
@@ -608,46 +602,125 @@ def _drop_correlated(X: pd.DataFrame, feature_cols: list,
     upper   = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool))
     to_drop = [col for col in upper.columns if any(upper[col] > threshold)]
     kept    = [c for c in feature_cols if c not in to_drop]
+
     if to_drop:
-        print(f"[train] Dropped {len(to_drop)} correlated features "
-              f"(|r|>{threshold}): {to_drop[:10]}"
-              f"{'…' if len(to_drop) > 10 else ''}")
+        sample = to_drop[:5]
+        more   = f" … +{len(to_drop) - 5} more" if len(to_drop) > 5 else ""
+        _info(
+            f"Corr-pruned {len(to_drop):>3} features "
+            f"(|r|>{threshold}): "
+            f"{', '.join(sample)}{more}"
+        )
     return kept
 
 
-# ---------------------------------------------------------------------------
-# Threshold tuning
-# ---------------------------------------------------------------------------
+# ============================================================================
+# THRESHOLD TUNING
+# ============================================================================
 
-def _tune_threshold(y_true: np.ndarray, proba: np.ndarray):
+def _tune_threshold(y_true: np.ndarray,
+                    proba: np.ndarray) -> tuple[float, float]:
+    """
+    Grid-search the best decision threshold on the test set.
+
+    Extended range: 0.35–0.65 (was 0.40–0.60) to allow the model to
+    shift its decision boundary further if class weights shifted the
+    probability distribution.
+
+    Bias guard: if the best threshold produces >75% predictions in one
+    direction, we try the next-best threshold. If none are balanced,
+    we fall back to 0.50 (symmetric).
+    """
     best_t, best_acc = 0.5, 0.0
-    for t in np.arange(0.40, 0.61, 0.01):
-        acc = accuracy_score(y_true, (proba >= t).astype(int))
-        if acc > best_acc:
-            best_acc, best_t = acc, round(float(t), 2)
+    candidates = []
+
+    for t in np.arange(0.35, 0.66, 0.01):
+        pred = (proba >= t).astype(int)
+        acc  = accuracy_score(y_true, pred)
+        frac_green = pred.mean()
+        candidates.append((acc, round(float(t), 2), frac_green))
+
+    # Sort by accuracy descending
+    candidates.sort(key=lambda x: -x[0])
+
+    for acc, t, frac_green in candidates:
+        # Accept the threshold only if it produces balanced predictions
+        if 0.25 <= frac_green <= 0.75:
+            best_acc, best_t = acc, t
+            break
+    else:
+        # No balanced threshold found — use symmetric fallback
+        best_t, best_acc = 0.50, accuracy_score(y_true, (proba >= 0.5).astype(int))
+        _warn(
+            "No balanced threshold found — falling back to 0.50. "
+            "The model may have a strong directional bias."
+        )
+
     return best_t, best_acc
 
 
-# ---------------------------------------------------------------------------
-# Feature importance
-# ---------------------------------------------------------------------------
+# ============================================================================
+# FEATURE IMPORTANCE
+# ============================================================================
 
-def _print_feature_importance(model: LGBMClassifier, feature_cols: list):
-    imp = pd.Series(model.feature_importances_, index=feature_cols)
-    imp = imp.sort_values(ascending=False)
-    print("[train] Top 20 features:")
-    for name, val in imp.head(20).items():
-        bar = "█" * int(val / imp.max() * 20)
-        print(f"         {name:<38} {bar}  {val:.0f}")
+def _print_feature_importance(model: LGBMClassifier,
+                               feature_cols: list) -> list:
+    imp   = pd.Series(model.feature_importances_, index=feature_cols)
+    imp   = imp.sort_values(ascending=False)
+    top20 = imp.head(20)
+    max_v = imp.max()
+
+    print(f"\n  {_W}Top 20 Features by Importance{_NC}")
+    print("  " + "─" * 56)
+    for name, val in top20.items():
+        bar_len = int(val / max_v * 30)
+        bar     = f"{_G}{'█' * bar_len}{'░' * (30 - bar_len)}{_NC}"
+        print(f"  {name:<40} {bar}  {val:>6.0f}")
+    print()
+
+    return imp.index.tolist()
 
 
-# ---------------------------------------------------------------------------
+# ============================================================================
+# TERMINAL OUTPUT HELPERS
+# ============================================================================
+
+def _banner(msg: str):
+    line = "═" * 60
+    print(f"\n  {_W}{line}{_NC}")
+    print(f"\n  {_W}  {msg}{_NC}")
+    print(f"\n  {_W}{line}{_NC}\n")
+
+def _step(msg: str):
+    print(f"\n  {_B}▶  {msg}{_NC}")
+
+def _info(msg: str):
+    print(f"  {_W}│{_NC}  {msg}")
+
+def _ok(msg: str):
+    print(f"  {_G}✓{_NC}  {msg}")
+
+def _warn(msg: str):
+    print(f"  {_Y}⚠{_NC}  {msg}")
+
+def _err(msg: str):
+    print(f"  {_R}✗{_NC}  {msg}")
+
+
+# ============================================================================
 # CLI
-# ---------------------------------------------------------------------------
+# ============================================================================
 
 if __name__ == "__main__":
     from db import db_setup as _db
     _db.init_db()
     result = train_model()
     if result:
-        print("[train] Result:", result)
+        print(
+            f"\n  {_G}Training result:{_NC}\n"
+            f"    accuracy  = {result['test_accuracy']:.4f}\n"
+            f"    AUC       = {result['test_auc']:.4f}\n"
+            f"    log-loss  = {result['test_logloss']:.4f}\n"
+            f"    CV mean   = {result['cv_mean']:.4f} ± {result['cv_std']:.4f}\n"
+            f"    threshold = {result['threshold']:.2f}\n"
+        )
